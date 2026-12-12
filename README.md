@@ -1,5 +1,7 @@
 # Energetski utrip šole
 
+> **Varnostna kopija.** Ta repozitorij hrani prejšnjo različico (generična šola z MILP, digitalni dvojček OŠ Matije Čopa, energijska ura). Nadaljnji razvoj poteka v [mmt_custom_school](https://github.com/PikaKriznar/mmt_custom_school) (https://pikakriznar.github.io/mmt_custom_school/).
+
 Demo interaktivnega energetskega portala za zaslon v šolski avli: sončna elektrarna (PV), baterijski hranilnik (BESS) in časovno prilagajanje kuhinjskih naprav.
 
 **Vsi podatki so simulirani za generično šolo.** Portal ne upravlja nobenih naprav.
