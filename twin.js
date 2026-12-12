@@ -55,7 +55,7 @@ const SUM_SCHOOL = sum(SHAPE_SCHOOL) * DT, SUM_OFF = sum(SHAPE_OFF) * DT;
 const PRESETS = {
   'os-matije-copa-kranj': {
     id: 'os-matije-copa-kranj', name: 'OŠ Matije Čopa Kranj', address: 'Ulica Tuga Vidmarja 1, 4000 Kranj',
-    query: 'Osnovna šola Matije Čopa, Kranj', fallback: { lat: 46.2437, lon: 14.3633 },
+    query: 'Osnovna šola Matije Čopa', fallback: { lat: 46.2437, lon: 14.3633 },
     note: 'Mestna občina Kranj je leta 2026 s partnerjem GEN-I postavila sončne elektrarne na strehe sedmih osnovnih šol. Ali je med njimi ta šola in kolikšna je moč, preverite pri šoli in vnesite v »Podatki šole«.',
   },
 };
@@ -105,26 +105,50 @@ function inside([x, y], poly) {
   }
   return c;
 }
-function ringsOf(el) {
-  if (el.type === 'way' && el.geometry && el.geometry.length > 3) return [el.geometry];
-  if (el.type === 'relation' && el.members) return el.members.filter((m) => m.role === 'outer' && m.geometry && m.geometry.length > 3).map((m) => m.geometry);
-  return [];
+// OSM poligoni: zunanji obroč + luknje (notranja dvorišča). Relacije so lahko razdeljene na več kosov poti.
+const samePt = (a, b) => Math.abs(a.lat - b.lat) < 1e-9 && Math.abs(a.lon - b.lon) < 1e-9;
+function assemble(ways) {
+  const pool = ways.filter((w) => w && w.length > 1).map((w) => w.slice()), rings = [];
+  while (pool.length) {
+    let cur = pool.shift(), guard = 0;
+    while (!samePt(cur[0], cur[cur.length - 1]) && guard++ < 500) {
+      const end = cur[cur.length - 1];
+      const i = pool.findIndex((w) => samePt(w[0], end) || samePt(w[w.length - 1], end));
+      if (i < 0) break;
+      let w = pool.splice(i, 1)[0]; if (!samePt(w[0], end)) w = w.reverse();
+      cur = cur.concat(w.slice(1));
+    }
+    if (cur.length > 3 && samePt(cur[0], cur[cur.length - 1])) rings.push(cur);
+  }
+  return rings;
 }
+function polysOf(el) {
+  if (el.type === 'way' && el.geometry && el.geometry.length > 3) return [{ outer: el.geometry, holes: [] }];
+  if (el.type !== 'relation' || !el.members) return [];
+  const outers = assemble(el.members.filter((m) => m.role !== 'inner' && m.geometry).map((m) => m.geometry));
+  const inners = assemble(el.members.filter((m) => m.role === 'inner' && m.geometry).map((m) => m.geometry));
+  const polys = outers.map((o) => ({ outer: o, holes: [] }));
+  const ll = (r) => r.map((g) => [g.lon, g.lat]);
+  for (const h of inners) { const host = polys.find((q) => inside([h[0].lon, h[0].lat], ll(q.outer))); if (host) host.holes.push(h); }
+  return polys;
+}
+const ringsOf = (el) => polysOf(el).map((q) => q.outer);
 // Stavbe šole. Deluje za vse načine vrisa v OSM:
 // (1) šola je območje (way/relation) → vse stavbe znotraj njega (tudi velike kampuse, prek bbox),
 // (2) šola je le točka ali naslov → najbližje šolsko območje v 300 m, sicer skupina sosednjih stavb okoli točke.
 function parseElements(res, P) {
-  const schools = [], blds = [];
+  const schools = [], blds = [], parts = [];
+  const local = (ring) => { const pts = ring.map((g) => P(g.lat, g.lon)); const f = pts[0], l = pts[pts.length - 1]; if (pts.length > 3 && f[0] === l[0] && f[1] === l[1]) pts.pop(); return pts; };
   for (const el of res.elements || []) {
-    for (const ring of ringsOf(el)) {
-      const pts = ring.map((g) => P(g.lat, g.lon));
-      if (pts.length > 3 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
-      const tags = el.tags || {};
-      if (tags.amenity === 'school') schools.push({ pts, tags, id: `${el.type}${el.id}` });
-      if (tags.building) blds.push({ pts, tags, id: `${el.type}${el.id}` });
-    }
+    const tags = el.tags || {};
+    polysOf(el).forEach((q, k) => {
+      const item = { pts: local(q.outer), holes: q.holes.map(local), tags, id: `${el.type}${el.id}:${k}` };
+      if (tags.amenity === 'school') schools.push(item);
+      if (tags.building && tags.building !== 'no') blds.push(item);
+      if (tags['building:part'] && tags['building:part'] !== 'no') parts.push(item);
+    });
   }
-  return { schools, blds };
+  return { schools, blds, parts };
 }
 const minDist = (a, b) => Math.min(...a.pts.flatMap((p) => b.pts.map((q) => Math.hypot(p[0] - q[0], p[1] - q[1]))));
 function clusterAround(blds, maxStart = 120) {
@@ -145,7 +169,7 @@ function clusterAround(blds, maxStart = 120) {
 }
 async function fetchBuildings(lat, lon, osm) {
   const P = project(lat, lon);
-  let site = null, chosen = [];
+  let site = null, chosen = [], allParts = [];
   if (osm && (osm.t === 'w' || osm.t === 'r')) {
     const sel = osm.t === 'w' ? `way(${osm.id})` : `rel(${osm.id})`;
     const first = await overpass(`[out:json][timeout:25];${sel};out tags geom;`);
@@ -153,8 +177,10 @@ async function fetchBuildings(lat, lon, osm) {
     const bb = el && el.bounds;
     if (bb) {
       const pad = 0.0003;
-      const res = await overpass(`[out:json][timeout:25];(way["building"](${bb.minlat - pad},${bb.minlon - pad},${bb.maxlat + pad},${bb.maxlon + pad});relation["building"](${bb.minlat - pad},${bb.minlon - pad},${bb.maxlat + pad},${bb.maxlon + pad}););out tags geom;`);
-      const { blds } = parseElements(res, P);
+      const box = `(${bb.minlat - pad},${bb.minlon - pad},${bb.maxlat + pad},${bb.maxlon + pad})`;
+      const res = await overpass(`[out:json][timeout:25];(way["building"]${box};relation["building"]${box};way["building:part"]${box};relation["building:part"]${box};);out tags geom;`);
+      const { blds, parts } = parseElements(res, P);
+      allParts = parts;
       const s0 = parseElements(first, P);
       site = s0.schools[0] || null;
       if (site) chosen = blds.filter((b) => inside(centroid(b.pts), site.pts));
@@ -164,9 +190,10 @@ async function fetchBuildings(lat, lon, osm) {
   if (!chosen.length) {
     const res = await overpass(`[out:json][timeout:25];
 (way(around:300,${lat},${lon})["amenity"="school"];relation(around:300,${lat},${lon})["amenity"="school"];)->.s;
-(way(around:250,${lat},${lon})["building"];relation(around:250,${lat},${lon})["building"];)->.b;
+(way(around:250,${lat},${lon})["building"];relation(around:250,${lat},${lon})["building"];way(around:250,${lat},${lon})["building:part"];relation(around:250,${lat},${lon})["building:part"];)->.b;
 (.s;.b;);out tags geom;`);
-    const { schools, blds } = parseElements(res, P);
+    const { schools, blds, parts } = parseElements(res, P);
+    allParts = parts;
     const dist = (x) => (inside([0, 0], x.pts) ? 0 : Math.min(...x.pts.map((p) => Math.hypot(...p))));
     schools.sort((x, y) => dist(x) - dist(y));
     site = schools.find((x) => dist(x) < 120) || null;
@@ -175,7 +202,14 @@ async function fetchBuildings(lat, lon, osm) {
   }
   const seen = new Set();
   chosen = chosen.filter((b) => !seen.has(b.id) && seen.add(b.id) && polyArea(b.pts) > 25);
-  return { site: site ? site.pts : null, buildings: chosen.map(toBuilding) };
+  // Deli stavb (building:part) z lastnimi višinami: pripadajo stavbi, v kateri leži njihovo središče.
+  const buildings = chosen.map((b) => {
+    const out = toBuilding(b);
+    const mine = allParts.filter((q) => q.id.split(':')[0] !== b.id.split(':')[0] && inside(centroid(q.pts), b.pts));
+    if (mine.length) { out.parts = mine.map(toBuilding); out.h = Math.max(...out.parts.map((q) => q.h + (q.roof ? q.roof.h : 0))); }
+    return out;
+  });
+  return { site: site ? site.pts : null, buildings };
 }
 
 // ---- Seznam vseh šol v Sloveniji (OSM, shranjen v brskalnik za 30 dni) ----------
@@ -220,14 +254,27 @@ function searchSchools(list, q, n = 8) {
   return scored.sort((a, b) => b[0] - a[0] || a[1].n.length - b[1].n.length).slice(0, n).map((s) => s[1]);
 }
 
+const num = (v) => { const x = parseFloat(String(v ?? '').replace(',', '.')); return Number.isFinite(x) ? x : null; };
 function toBuilding(b) {
   const t = b.tags, name = `${t.name || ''} ${t.description || ''}`.toLowerCase();
-  const gym = /sports_hall|gymnasium/.test(t.building) || t.leisure === 'sports_hall' || /telovadnic|dvoran/.test(name);
-  const lv = parseFloat(t['building:levels']);
-  const levels = Number.isFinite(lv) && lv > 0 ? lv : gym ? 1 : 2;
-  const hTag = parseFloat(t.height);
-  const h = Number.isFinite(hTag) && hTag > 2 ? hTag : gym ? 8.5 : levels * ASSUME.floorH;
-  return { pts: b.pts.map(([x, y]) => [+x.toFixed(2), +y.toFixed(2)]), levels, h, kind: gym ? 'gym' : 'school', area: Math.round(polyArea(b.pts)), levelsKnown: Number.isFinite(lv) };
+  const gym = /sports_hall|gymnasium|sports_centre/.test(`${t.building} ${t['building:part']}`) || t.leisure === 'sports_hall' || /telovadnic|dvoran/.test(name);
+  const lv = num(t['building:levels']), minLv = num(t['building:min_level']);
+  const levels = lv > 0 ? lv : gym ? 1 : 2;
+  const shape = t['roof:shape'];
+  const pitched = ['gabled', 'hipped', 'pyramidal', 'half-hipped', 'skillion'].includes(shape);
+  let roofH = pitched ? num(t['roof:height']) : 0;
+  if (pitched && roofH == null) { const rl = num(t['roof:levels']); roofH = rl != null ? rl * 2.6 : null; }
+  const total = num(t.height);
+  let wallTop = total != null && total > 2 ? total - (roofH || 0) : gym ? 8.5 : levels * ASSUME.floorH;
+  const minH = num(t.min_height) ?? (minLv != null ? minLv * ASSUME.floorH : 0);
+  const rd = (q) => q.map(([x, y]) => [+x.toFixed(2), +y.toFixed(2)]);
+  const area = polyArea(b.pts) - sum((b.holes || []).map(polyArea));
+  const out = { pts: rd(b.pts), holes: (b.holes || []).map(rd), levels, h: Math.max(wallTop, minH + 2.5), minH, kind: gym ? 'gym' : 'school', area: Math.round(area), levelsKnown: lv != null || total != null };
+  if (pitched) out.roof = { shape, h: roofH };
+  const col = (v) => (/^#?[0-9a-f]{3,6}$|^[a-z]+$/i.test(v || '') ? v : null);
+  if (col(t['building:colour'])) out.colour = t['building:colour'];
+  if (col(t['roof:colour'])) out.roofColour = t['roof:colour'];
+  return out;
 }
 function syntheticBuildings(pupils = 450) {
   const s = Math.sqrt(pupils / 450);
@@ -255,8 +302,9 @@ function estimate(p) {
 const val = (p, key) => (p.user && p.user[key] != null && p.user[key] !== '' ? +p.user[key] : p.est[key]);
 const isUser = (p, key) => p.user && p.user[key] != null && p.user[key] !== '';
 
+const PROFILE_V = 3; // povečaj, ko se spremeni branje stavb: shranjene šole se takrat ponovno naložijo
 async function buildProfile({ id, name, address, lat, lon, note, osm }, onStep = () => {}) {
-  const p = { id, name, address, lat, lon, note, osm, user: {}, sources: {}, created: new Date().toISOString() };
+  const p = { v: PROFILE_V, id, name, address, lat, lon, note, osm, user: {}, sources: {}, created: new Date().toISOString() };
   onStep('Nalagam obrise stavb iz OpenStreetMap …');
   try {
     const r = await fetchBuildings(lat, lon, osm);
@@ -468,9 +516,8 @@ function createScene(host) {
   const group = new THREE.Group(); scene.add(group);
   let alive = true, radius = 60;
   const mats = {
-    school: new THREE.MeshStandardMaterial({ color: 0xf3efe6, roughness: 0.9 }),
-    gym: new THREE.MeshStandardMaterial({ color: 0xdfe6ee, roughness: 0.9 }),
     roof: new THREE.MeshStandardMaterial({ color: 0x9aa3ad, roughness: 0.8 }),
+    pitched: new THREE.MeshStandardMaterial({ color: 0xa8553d, roughness: 0.85, side: THREE.DoubleSide }),
     pv: new THREE.MeshStandardMaterial({ color: 0x1d3c78, roughness: 0.35, metalness: 0.3 }),
     edge: new THREE.LineBasicMaterial({ color: 0x5b6470, transparent: true, opacity: 0.5 }),
   };
@@ -479,6 +526,91 @@ function createScene(host) {
   const statusRing = new THREE.Mesh(new THREE.RingGeometry(0.93, 1, 96), new THREE.MeshBasicMaterial({ color: 0x1baf7a, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
   statusRing.rotation.x = -Math.PI / 2; statusRing.position.y = 0.08; scene.add(statusRing);
   const siteMat = new THREE.MeshStandardMaterial({ color: 0xb8c8a2, roughness: 1 });
+  let aerial = null;
+
+  // Fasada z okni: tekstura v metrih (ExtrudeGeometry da stenam UV v metrih), en kos = 3 m × 1 etaža.
+  function facadeCanvas(gym) {
+    const c = document.createElement('canvas'); c.width = 128; c.height = 154;
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    g.fillStyle = '#5d7389';
+    if (gym) g.fillRect(6, 10, 116, 34); else g.fillRect(26, 36, 76, 70);
+    g.fillStyle = 'rgba(255,255,255,.35)';
+    if (gym) g.fillRect(62, 10, 4, 34); else g.fillRect(62, 36, 4, 70);
+    return c;
+  }
+  const facadeImg = { school: facadeCanvas(false), gym: facadeCanvas(true) };
+  const wallCache = {};
+  function wallMat(kind, colour, h) {
+    const key = `${kind}|${colour || ''}|${kind === 'gym' ? h.toFixed(1) : ''}`;
+    if (wallCache[key]) return wallCache[key];
+    const tex = new THREE.CanvasTexture(facadeImg[kind]);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+    const fh = kind === 'gym' ? h : ASSUME.floorH;
+    tex.repeat.set(1 / 3, 1 / fh); tex.offset.set(0, -1 / fh);
+    let col = new THREE.Color(kind === 'gym' ? 0xe3e8ee : 0xf2ede2);
+    if (colour) { try { col = new THREE.Color(colour.startsWith('#') || !/^[0-9a-f]+$/i.test(colour) ? colour : `#${colour}`); } catch (e) { /* neznana barva */ } }
+    return (wallCache[key] = new THREE.MeshStandardMaterial({ map: tex, color: col, roughness: 0.9 }));
+  }
+  const roofMat = (colour, pitched) => {
+    if (!colour) return pitched ? mats.pitched : mats.roof;
+    const m = (pitched ? mats.pitched : mats.roof).clone();
+    try { m.color = new THREE.Color(/^[0-9a-f]{3,6}$/i.test(colour) ? `#${colour}` : colour); } catch (e) { /* ignore */ }
+    return m;
+  };
+  // Usmerjen najmanjši pravokotnik (za strehe na dve kapi in štirikapnice).
+  function obb(pts) {
+    let best = null;
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length];
+      const a = Math.atan2(y2 - y1, x2 - x1), c = Math.cos(a), si = Math.sin(a);
+      const us = pts.map(([x, y]) => x * c + y * si), vs = pts.map(([x, y]) => -x * si + y * c);
+      const u0 = Math.min(...us), u1 = Math.max(...us), v0 = Math.min(...vs), v1 = Math.max(...vs);
+      const area = (u1 - u0) * (v1 - v0);
+      if (!best || area < best.area) best = { area, a, u0, u1, v0, v1 };
+    }
+    let { a, u0, u1, v0, v1 } = best;
+    const uc = (u0 + u1) / 2, vc = (v0 + v1) / 2;
+    let L = u1 - u0, W = v1 - v0;
+    if (W > L) { [L, W] = [W, L]; a += Math.PI / 2; }
+    const c = Math.cos(best.a), si = Math.sin(best.a);
+    return { cx: uc * c - vc * si, cy: uc * si + vc * c, a, L, W, fill: polyArea(pts) / best.area };
+  }
+  function pitchedRoof(b) {
+    const o = obb(b.pts);
+    if (o.fill < 0.8) return null; // zapletena oblika: ostane ravna streha
+    const rh = b.roof.h ?? Math.min(o.W * 0.32, 7);
+    const c = Math.cos(o.a), si = Math.sin(o.a), y0 = b.h;
+    const P = (u, v, z) => [o.cx + u * c - v * si, z, -(o.cy + u * si + v * c)];
+    const L = o.L / 2, W = o.W / 2;
+    const A = P(-L, -W, y0), B = P(L, -W, y0), C = P(L, W, y0), D = P(-L, W, y0);
+    let tris;
+    if (b.roof.shape === 'pyramidal') { const T = P(0, 0, y0 + rh); tris = [A, B, T, B, C, T, C, D, T, D, A, T]; }
+    else if (b.roof.shape === 'skillion') { const C2 = P(L, W, y0 + rh), D2 = P(-L, W, y0 + rh); tris = [A, B, C2, A, C2, D2, B, C, C2, A, D2, D, D, C, C2, D, C2, D2]; }
+    else {
+      const inset = b.roof.shape === 'gabled' ? 0 : Math.min(W, L * 0.45);
+      const R1 = P(-L + inset, 0, y0 + rh), R2 = P(L - inset, 0, y0 + rh);
+      tris = [A, B, R2, A, R2, R1, C, D, R1, C, R1, R2, D, A, R1, B, C, R2];
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(tris.flat(), 3));
+    g.computeVertexNormals();
+    return g;
+  }
+  function addVolume(b, parent) {
+    const sh = shapeOf(b.pts);
+    (b.holes || []).forEach((h) => { const hp = new THREE.Path(); h.forEach(([x, y], i) => (i ? hp.lineTo(x, y) : hp.moveTo(x, y))); sh.holes.push(hp); });
+    const depth = Math.max(1, b.h - (b.minH || 0));
+    const g = new THREE.ExtrudeGeometry(sh, { depth, bevelEnabled: false });
+    g.rotateX(-Math.PI / 2);
+    const roofG = b.roof ? pitchedRoof(b) : null;
+    const mesh = new THREE.Mesh(g, [roofMat(b.roofColour, false), wallMat(b.kind, b.colour, depth)]);
+    mesh.position.y = b.minH || 0;
+    mesh.castShadow = true; mesh.receiveShadow = true; parent.add(mesh);
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(g, 30), mats.edge); edges.position.y = mesh.position.y; parent.add(edges);
+    if (roofG) { const r = new THREE.Mesh(roofG, roofMat(b.roofColour, true)); r.castShadow = true; parent.add(r); }
+    return !roofG;
+  }
 
   function shapeOf(pts, s = 1) {
     const [cx, cy] = centroid(pts);
@@ -497,25 +629,18 @@ function createScene(host) {
       const m = new THREE.Mesh(g, siteMat); m.position.y = 0.04; m.receiveShadow = true; group.add(m);
     }
     const pvLeft = Math.round(val(p, 'pvKwp') / 0.42); // en modul ≈ 420 W
-    const byRoof = [...p.buildings].sort((a, b) => b.area - a.area);
+    const flatRoofs = [];
     for (const b of p.buildings) {
-      const g = new THREE.ExtrudeGeometry(shapeOf(b.pts), { depth: b.h, bevelEnabled: false });
-      g.rotateX(-Math.PI / 2);
-      const mesh = new THREE.Mesh(g, [mats.roof, b.kind === 'gym' ? mats.gym : mats.school]);
-      mesh.castShadow = true; mesh.receiveShadow = true; group.add(mesh);
-      group.add(new THREE.LineSegments(new THREE.EdgesGeometry(g, 30), mats.edge));
-      // nadstropja
-      for (let l = 1; l < Math.round(b.h / ASSUME.floorH) && b.kind !== 'gym'; l++) {
-        const pts = b.pts.map(([x, y]) => new THREE.Vector3(x, l * ASSUME.floorH, -y)); pts.push(pts[0].clone());
-        group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mats.edge));
-      }
+      if (b.parts && b.parts.length) b.parts.forEach((q) => { if (addVolume(q, group)) flatRoofs.push(q); });
+      else if (addVolume(b, group)) flatRoofs.push(b);
     }
+    const byRoof = flatRoofs.filter((b) => !(b.holes && b.holes.length > 0 && b.area < 200)).sort((x, y) => y.area - x.area);
     const panelGeo = new THREE.BoxGeometry(1.7, 0.12, 1.0);
     const spots = [];
     for (const b of byRoof) {
       if (spots.length >= pvLeft || b.area < 60) continue;
       const xs = b.pts.map((q) => q[0]), ys = b.pts.map((q) => q[1]);
-      const ok = (x, y) => [[-1.1, -0.8], [1.1, -0.8], [1.1, 0.8], [-1.1, 0.8]].every(([dx, dy]) => inside([x + dx, y + dy], b.pts));
+      const ok = (x, y) => [[-1.1, -0.8], [1.1, -0.8], [1.1, 0.8], [-1.1, 0.8]].every(([dx, dy]) => inside([x + dx, y + dy], b.pts) && !(b.holes || []).some((h) => inside([x + dx, y + dy], h)));
       for (let y = Math.min(...ys) + 1.5; y < Math.max(...ys) - 1.2; y += 1.9) {
         for (let x = Math.min(...xs) + 1.5; x < Math.max(...xs) - 1.2; x += 2.0) {
           if (spots.length >= pvLeft) break;
@@ -530,10 +655,60 @@ function createScene(host) {
       inst.castShadow = true; group.add(inst);
     }
     ground.scale.setScalar(radius * 1.45); statusRing.scale.setScalar(radius * 1.35);
-    camera.position.set(radius * 2.0, radius * 1.7, radius * 2.4); controls.target.set(0, 4, 0);
+    loadAerial(p, cx, cy, radius * 1.45);
+    camera.position.set(radius * 1.45, radius * 1.2, radius * 1.75); controls.target.set(0, 4, 0);
     sun.shadow.camera.left = sun.shadow.camera.bottom = -radius * 1.6; sun.shadow.camera.right = sun.shadow.camera.top = radius * 1.6; sun.shadow.camera.far = radius * 8; sun.shadow.camera.updateProjectionMatrix();
     resize();
   }
+  // Letalski posnetek pod modelom, da se vidi, ali se obrisi ujemajo z resnično šolo.
+  const TILE_SOURCES = [
+    (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`,
+    (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+  ];
+  let aerialToken = 0;
+  function loadAerial(p, cx, cy, R) {
+    const token = ++aerialToken;
+    if (aerial) { group.remove(aerial); aerial = null; }
+    const kx = Math.cos(p.lat * Math.PI / 180) * 111320, ky = 110540;
+    const toLL = (x, y) => [p.lat + y / ky, p.lon + x / kx];
+    const [latN, lonW] = toLL(cx - R, cy + R), [latS, lonE] = toLL(cx + R, cy - R);
+    let z = 19;
+    const tx = (lon) => ((lon + 180) / 360) * 2 ** z;
+    const ty = (lat) => { const r = lat * Math.PI / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * 2 ** z; };
+    while (z > 15 && (Math.floor(tx(lonE)) - Math.floor(tx(lonW)) + 1) * (Math.floor(ty(latS)) - Math.floor(ty(latN)) + 1) > 30) z--;
+    const x0 = Math.floor(tx(lonW)), x1 = Math.floor(tx(lonE)), y0 = Math.floor(ty(latN)), y1 = Math.floor(ty(latS));
+    const canvas = document.createElement('canvas'); canvas.width = (x1 - x0 + 1) * 256; canvas.height = (y1 - y0 + 1) * 256;
+    const g = canvas.getContext('2d');
+    const loadTile = (x, y, k = 0) => new Promise((res) => {
+      if (k >= TILE_SOURCES.length) return res(false);
+      const img = new Image(); img.crossOrigin = 'anonymous';
+      img.onload = () => { g.drawImage(img, (x - x0) * 256, (y - y0) * 256); res(k === 0 ? 'esri' : 'osm'); };
+      img.onerror = () => loadTile(x, y, k + 1).then(res);
+      img.src = TILE_SOURCES[k](z, x, y);
+    });
+    const jobs = [];
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) jobs.push(loadTile(x, y));
+    Promise.all(jobs).then((r) => {
+      if (token !== aerialToken || !r.some(Boolean)) return;
+      aerialSource = r.includes('esri') ? 'esri' : 'osm';
+      const lon = (X) => (X / 2 ** z) * 360 - 180, lat = (Y) => (Math.atan(Math.sinh(Math.PI * (1 - (2 * Y) / 2 ** z))) * 180) / Math.PI;
+      const W0 = (lon(x0) - p.lon) * kx, E0 = (lon(x1 + 1) - p.lon) * kx, N0 = (lat(y0) - p.lat) * ky, S0 = (lat(y1 + 1) - p.lat) * ky;
+      // mehak krožni rob
+      const px = (x) => ((x - W0) / (E0 - W0)) * canvas.width, py = (y) => ((N0 - y) / (N0 - S0)) * canvas.height;
+      const rr = (R / (E0 - W0)) * canvas.width;
+      const mask = g.createRadialGradient(px(cx), py(cy), rr * 0.82, px(cx), py(cy), rr);
+      mask.addColorStop(0, 'rgba(0,0,0,1)'); mask.addColorStop(1, 'rgba(0,0,0,0)');
+      g.globalCompositeOperation = 'destination-in'; g.fillStyle = mask; g.fillRect(0, 0, canvas.width, canvas.height);
+      const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
+      const geo = new THREE.PlaneGeometry(E0 - W0, N0 - S0); geo.rotateX(-Math.PI / 2);
+      aerial = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: tex, transparent: true, roughness: 1, depthWrite: false }));
+      aerial.position.set((W0 + E0) / 2, 0.06, -(N0 + S0) / 2); aerial.receiveShadow = true; aerial.renderOrder = -1;
+      group.add(aerial);
+      group.children.filter((c) => c.material === siteMat).forEach((c) => { c.visible = false; });
+      onAerial && onAerial(aerialSource);
+    });
+  }
+  let aerialSource = null, onAerial = null;
   function setStatus(ok, hour = 12) {
     statusRing.material.color.set(ok == null ? 0x9aa3ad : ok ? 0x1baf7a : 0xd92d20);
     const az = ((hour - 12) / 12) * Math.PI, el = Math.max(0.15, Math.cos(((hour - 12.5) / 7) * Math.PI / 2) * 0.9);
@@ -546,7 +721,7 @@ function createScene(host) {
   }
   const ro = new ResizeObserver(resize); ro.observe(host);
   (function loop() { if (!alive) return; requestAnimationFrame(loop); if (!host.offsetParent) return; controls.update(); renderer.render(scene, camera); })();
-  return { setProfile, setStatus, dispose() { alive = false; ro.disconnect(); renderer.dispose(); renderer.domElement.remove(); } };
+  return { setProfile, setStatus, onAerial(fn) { onAerial = fn; if (aerialSource) fn(aerialSource); }, dispose() { alive = false; ro.disconnect(); renderer.dispose(); renderer.domElement.remove(); } };
 }
 
 // ---- Uvoz meritev (CSV iz Moj elektro ali merilnika šole) ------------------------
@@ -590,7 +765,7 @@ const SOURCES_HTML = `
   <li><b>Sončna elektrarna</b>: moč (kWp) pove upravljavec (občina, šola). Brez podatka je ocena iz velikosti strehe.</li>`;
 
 function mountTwin(host, profile, { onChange, onDelete } = {}) {
-  let p = profile, weather = {}, weatherState = 'loading', sel = iso(new Date()), scene = null;
+  let p = profile, weather = {}, weatherState = 'loading', sel = iso(new Date()), scene = null, aerialSrc = null;
   host.innerHTML = `
     <div class="twin">
       <div class="card twin-head">
@@ -700,7 +875,7 @@ function mountTwin(host, profile, { onChange, onDelete } = {}) {
     } else {
       better.innerHTML = `<h2 class="better-title good">Tako naprej!</h2><p class="sub">Jutri je cilj največ <b>${fmt(tom.budgetTotal)} kWh</b>. ${dm.sun > 1 ? 'Elektrika s strehe je najcenejša: porabite jo takrat, ko sije sonce.' : ''}</p>`;
     }
-    $('.twin-cap', host).textContent = `${p.sources.buildings === 'osm' ? 'Obrisi stavb: © sodelavci OpenStreetMap.' : 'Shematski model: za to lokacijo v OpenStreetMap ni obrisov stavb.'} Višine: ${p.buildings.every((b) => b.levelsKnown) ? 'iz OSM' : 'ocena'}. Krog okoli šole je ${dm.ok ? 'zelen' : 'rdeč'}.`;
+    $('.twin-cap', host).textContent = `${p.sources.buildings === 'osm' ? 'Obrisi stavb: © sodelavci OpenStreetMap.' : 'Shematski model: za to lokacijo v OpenStreetMap ni obrisov stavb.'} ${aerialSrc === 'esri' ? 'Posnetek: Esri, Maxar, Earthstar Geographics.' : aerialSrc === 'osm' ? 'Podlaga: © OpenStreetMap.' : ''} Višine: ${p.buildings.every((b) => b.levelsKnown) ? 'iz OSM' : 'ocena (2 etaži), popravite v OSM z building:levels'}. Krog okoli šole je ${dm.ok ? 'zelen' : 'rdeč'}.`;
     badges();
     if (scene) scene.setStatus(dm.ok, dm.isToday ? n.getHours() + n.getMinutes() / 60 : 12);
   }
@@ -731,7 +906,7 @@ function mountTwin(host, profile, { onChange, onDelete } = {}) {
   });
 
   fillForm(); render();
-  import('three').then(() => { scene = createScene($('.twin-canvas', host)); scene.setProfile(p); render(); }).catch(() => { $('.twin-canvas', host).textContent = '3D modela ni bilo mogoče naložiti.'; });
+  import('three').then(() => { scene = createScene($('.twin-canvas', host)); scene.onAerial((src) => { aerialSrc = src; render(); }); scene.setProfile(p); render(); }).catch(() => { $('.twin-canvas', host).textContent = '3D modela ni bilo mogoče naložiti.'; });
   fetchWeather(p.lat, p.lon).then((w) => { weather = w; weatherState = 'ok'; render(); }).catch(() => { weatherState = 'off'; render(); });
   const tick = setInterval(() => { if (host.offsetParent && sel === iso(new Date())) render(); }, 60000);
   return { dispose() { clearInterval(tick); scene?.dispose(); host.innerHTML = ''; } };
@@ -740,15 +915,26 @@ function mountTwin(host, profile, { onChange, onDelete } = {}) {
 // ---- Zavihek: prednastavljena šola ------------------------------------------------
 async function ensurePreset(id, status) {
   let p = loadProfile(id);
-  if (p && p.buildings && p.sources.buildings === 'osm') return p;
+  if (p && p.v === PROFILE_V && p.buildings && p.sources.buildings === 'osm') return p;
   const pre = PRESETS[id];
-  let lat = pre.fallback.lat, lon = pre.fallback.lon;
+  let lat = pre.fallback.lat, lon = pre.fallback.lon, osm = null;
   status('Iščem šolo na zemljevidu …');
-  try { const r = await geocode(pre.query); const hit = r.find((x) => x.isSchool) || r[0]; if (hit) { lat = hit.lat; lon = hit.lon; } } catch (e) { /* uporabimo približne koordinate */ }
-  const fresh = await buildProfile({ ...pre, lat, lon }, status);
+  try {
+    const hit = searchSchools(await loadSchoolIndex(), pre.query, 1)[0];
+    if (hit) { lat = hit.lat; lon = hit.lon; osm = { t: hit.t, id: hit.id }; }
+  } catch (e) { /* seznam ni dosegljiv: poskusimo z iskanjem po naslovu */ }
+  if (!osm) { try { const r = await geocode(pre.query); const hit = r.find((x) => x.isSchool) || r[0]; if (hit) { lat = hit.lat; lon = hit.lon; } } catch (e) { /* približne koordinate */ } }
+  const fresh = await buildProfile({ ...pre, lat, lon, osm }, status);
   if (p) { fresh.user = p.user; fresh.meter = p.meter; }
   saveProfile(fresh);
   return fresh;
+}
+// Starejše shranjene šole ponovno naložimo z novim branjem stavb (vnosi šole ostanejo).
+async function refreshProfile(p) {
+  if (p.v === PROFILE_V && p.sources.buildings === 'osm') return p;
+  const fresh = await buildProfile({ id: p.id, name: p.name, address: p.address, lat: p.lat, lon: p.lon, note: p.note, osm: p.osm });
+  if (fresh.sources.buildings !== 'osm' && p.sources.buildings === 'osm') return p;
+  fresh.user = p.user; fresh.meter = p.meter; saveProfile(fresh); return fresh;
 }
 
 const views = {};
@@ -830,7 +1016,7 @@ function showCustom(hostSel) {
       : `<p class="sub">${p.osmError ? 'OpenStreetMap se ni odzval, zato je model zaenkrat shematski. Poskusite znova čez minuto.' : 'Za to šolo v OpenStreetMap ni obrisov stavb, zato je model shematski. Stavbe lahko kdorkoli doriše na openstreetmap.org.'}</p>`;
     open(p);
   });
-  host.addEventListener('click', (e) => { const b = e.target.closest('[data-open]'); if (b) { const p = loadProfile(b.dataset.open); if (p) open(p); } });
+  host.addEventListener('click', async (e) => { const b = e.target.closest('[data-open]'); if (b) { const p = loadProfile(b.dataset.open); if (p) open(await refreshProfile(p)); } });
   saved();
   loadSchoolIndex().then((l) => {
     list = l;
@@ -839,7 +1025,7 @@ function showCustom(hostSel) {
     if (input.value.trim()) input.dispatchEvent(new Event('input'));
   }).catch(() => { $('.gen-index', host).textContent = 'Seznama šol ni bilo mogoče naložiti. Iščete lahko po imenu ali naslovu.'; });
   const want = new URLSearchParams(location.search).get('school');
-  if (want && !PRESETS[want] && loadProfile(want)) open(loadProfile(want));
+  if (want && !PRESETS[want] && loadProfile(want)) refreshProfile(loadProfile(want)).then(open);
 }
 
 window.TWIN = {
