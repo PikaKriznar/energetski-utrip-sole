@@ -37,3 +37,7 @@ Energijska ura je ideja »dneva preseganja« (Earth Overshoot Day), preslikana n
 | Letna poraba, kWp elektrarne, št. učencev | vnos šole | ocena iz površine in strehe |
 
 Predpostavke so zbrane v `ASSUME` na vrhu `twin.js`. Šolski koledar je približen (`HOLIDAYS`, `BREAKS`).
+
+### Podatki o šolah brez javnih strežnikov
+
+Javni strežniki Overpass so pogosto preobremenjeni, zato portal seznam šol in obrise stavb najprej naloži iz repozitorija (`data/schools-si.json`, `data/buildings/`). Datoteke pripravi `tools/build_schools.py`, ki ga GitHub Actions zažene vsak ponedeljek (ali ročno: *Actions → Podatki o šolah → Run workflow*). Šola, ki je v OSM dodana pozneje, se naloži prek Overpass, če je ta dosegljiv.

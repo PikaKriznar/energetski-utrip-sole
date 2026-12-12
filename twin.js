@@ -83,14 +83,24 @@ async function geocode(q) {
   return res.map((r) => ({ name: r.name || r.display_name.split(',')[0], label: r.display_name, lat: +r.lat, lon: +r.lon, isSchool: r.type === 'school' || r.category === 'amenity' && r.type === 'school' }))
     .sort((a, b) => b.isSchool - a.isSchool);
 }
-const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
-async function overpass(query) {
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://maps.mail.ru/osm/tools/overpass/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+// Javni strežniki Overpass so pogosto preobremenjeni: poskusimo vse po vrsti, nazadnje uspešnega najprej.
+let overpassFirst = 0;
+async function overpass(query, ms = 25000) {
   let err;
-  for (const url of OVERPASS) {
-    try { return await getJson(url, { method: 'POST', body: `data=${encodeURIComponent(query)}`, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }, 30000); } catch (e) { err = e; }
+  for (let k = 0; k < OVERPASS.length; k++) {
+    const i = (overpassFirst + k) % OVERPASS.length;
+    try {
+      const r = await getJson(OVERPASS[i], { method: 'POST', body: `data=${encodeURIComponent(query)}`, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }, ms);
+      if (r && r.remark && /runtime error|timed out|out of memory/i.test(r.remark) && !(r.elements || []).length) throw new Error(r.remark);
+      overpassFirst = i; return r;
+    } catch (e) { err = e; }
   }
   throw err;
 }
+// Statični podatki iz repozitorija (tools/build_schools.py, tedensko v GitHub Actions).
+const DATA_BASE = new URL('./data/', document.baseURI).href;
+const staticJson = (path) => getJson(DATA_BASE + path, {}, 15000).catch(() => null);
 function project(lat0, lon0) {
   const kx = Math.cos(lat0 * Math.PI / 180) * 111320, ky = 110540;
   return (lat, lon) => [(lon - lon0) * kx, (lat - lat0) * ky];
@@ -170,7 +180,24 @@ function clusterAround(blds, maxStart = 120) {
 async function fetchBuildings(lat, lon, osm) {
   const P = project(lat, lon);
   let site = null, chosen = [], allParts = [];
-  if (osm && (osm.t === 'w' || osm.t === 'r')) {
+  if (!osm && schoolIndex) { // zadetek po naslovu: najbližja šola s seznama (do 150 m)
+    const near = schoolIndex.map((x) => [Math.hypot(...P(x.lat, x.lon)), x]).sort((a, b) => a[0] - b[0])[0];
+    if (near && near[0] < 150) osm = { t: near[1].t, id: near[1].id };
+  }
+  const pre = osm ? await staticJson(`buildings/${osm.t}${osm.id}.json`) : null;
+  if (pre && (osm.t === 'w' || osm.t === 'r')) {
+    const { schools, blds, parts } = parseElements(pre, P);
+    site = schools[0] || null; allParts = parts;
+    chosen = site ? blds.filter((b) => inside(centroid(b.pts), site.pts) || b.id.split(':')[0] === site.id.split(':')[0]) : blds;
+  } else if (pre && osm.t === 'n') {
+    const { schools, blds, parts } = parseElements(pre, P);
+    allParts = parts;
+    const dist = (x) => (inside([0, 0], x.pts) ? 0 : Math.min(...x.pts.map((q) => Math.hypot(...q))));
+    site = schools.sort((x, y) => dist(x) - dist(y)).find((x) => dist(x) < 120) || null;
+    if (site) chosen = blds.filter((b) => inside(centroid(b.pts), site.pts));
+    if (!chosen.length) chosen = clusterAround(blds);
+  }
+  if (!chosen.length && osm && (osm.t === 'w' || osm.t === 'r')) {
     const sel = osm.t === 'w' ? `way(${osm.id})` : `rel(${osm.id})`;
     const first = await overpass(`[out:json][timeout:25];${sel};out tags geom;`);
     const el = (first.elements || [])[0];
@@ -221,9 +248,14 @@ async function loadSchoolIndex(force = false) {
   if (schoolIndex && !force) return schoolIndex;
   try {
     const c = JSON.parse(localStorage.getItem('eus-si-schools'));
-    if (!force && c && c.v === 2 && Date.now() - c.at < 30 * 864e5) return (schoolIndex = c.list);
+    if (!force && c && c.v === 2 && Date.now() - c.at < 7 * 864e5) return (schoolIndex = c.list);
   } catch (e) { /* ni shranjeno */ }
-  const res = await overpass(`[out:json][timeout:90];area["ISO3166-1"="SI"][admin_level=2]->.si;(nwr["amenity"="school"](area.si););out center tags;`);
+  const pre = await staticJson('schools-si.json');
+  if (pre && pre.list && pre.list.length) {
+    pre.list.forEach((x) => { x.k = norm(`${x.n} ${x.a}`); });
+    return (schoolIndex = pre.list);
+  }
+  const res = await overpass(`[out:json][timeout:90];area["ISO3166-1"="SI"][admin_level=2]->.si;(nwr["amenity"="school"](area.si););out center tags;`, 60000);
   const list = [];
   for (const el of res.elements || []) {
     const t = el.tags || {}, name = t.name || t['name:sl'] || t.official_name;
