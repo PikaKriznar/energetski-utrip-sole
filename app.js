@@ -657,16 +657,9 @@
   function paintPalette() {
     document.querySelectorAll('.pal').forEach((b) => { const id = b.dataset.type, n = usedSlots(id).length, max = window.LAB.SLOTS[id].length; b.disabled = n >= max; b.querySelector('em').textContent = `${n}/${max}`; });
   }
-  // Everyday comparisons: a 45 W laptop for a 7-hour school day; a 400 m lap in 2 minutes at 100 W.
-  const SCHOOL_YEAR_DAYS = 190, LAPTOP_DAY_KWH = 0.045 * 7, KWH_TO_LAPS = 1000 / (100 * (2 / 60));
-  const UNITS = {
-    money: { label: '€', tab: 'Denar', value: (dc) => `${signed(dc, 2)} €`, sub: (dc) => `na dan · ${signed(dc * SCHOOL_YEAR_DAYS, 0)} € v šolskem letu` },
-    laptops: { label: '💻', tab: 'Prenosniki', value: (dc, dg) => signed(dg / LAPTOP_DAY_KWH, 0), sub: () => 'prenosnikov za cel šolski dan' },
-    laps: { label: '🏃', tab: 'Krogi', value: (dc, dg) => signed(dg * KWH_TO_LAPS, 0), sub: () => 'krogov teka po stadionu' },
-  };
-  const NOTE = { money: 'Ocena: 190 šolskih dni.', laptops: 'Prenosnik 45 W, 7 ur.', laps: 'Krog 400 m v 2 min pri 100 W.' };
+  // One tangible unit only: money. Laptops and running laps were read literally (e.g. "+30 laptops" as a device to add), so they were removed.
+  const SCHOOL_YEAR_DAYS = 190, PRICE_DAY = D.meta.priceHigh;
   function signed(v, d) { const r = Number(v.toFixed(d)); return r === 0 ? fmt(0, d) : `${r > 0 ? '+' : '−'}${fmt(Math.abs(r), d)}`; }
-  lab.unit = 'money';
   function itemEffects() {
     const full = lab.sim.kpi, counts = {};
     return lab.items.map((it) => {
@@ -681,19 +674,16 @@
     const row = (name, was, now) => `<div class="lab-kpi"><span>${name}</span><strong><small>${was} →</small>${now}</strong></div>`;
     $('#lab-kpis').innerHTML = row('Samozadostnost', `${fmt(kb.selfSuff)} %`, `${fmt(ka.selfSuff)} %`) + row('Iz omrežja', `${fmt(kb.grid)}`, `${fmt(ka.grid)} kWh`) + row('Strošek dneva', `${fmt(kb.cost, 2)}`, `${fmt(ka.cost, 2)} €`)
       + (ka.peak > limit ? `<p class="lab-warn">⚠ Preobremenitev priključka: ${kw(ka.peak)} (meja ${limit} kW)</p>` : '');
-    const unit = UNITS[lab.unit], dc = ka.cost - kb.cost, dg = ka.grid - kb.grid;
+    const dc = ka.cost - kb.cost, dg = ka.grid - kb.grid;
     const effects = itemEffects();
-    const mag = (e) => Math.abs(lab.unit === 'money' ? e.dc : e.dg);
-    const max = Math.max(1e-6, ...effects.map(mag));
-    const tabs = Object.entries(UNITS).map(([id, u]) => `<button data-unit="${id}" aria-pressed="${lab.unit === id}">${u.tab}</button>`).join('');
-    const tone = (dcost, dgrid) => { const v = unit.value(dcost, dgrid); return v.startsWith('+') ? 'bad' : v.startsWith('−') ? 'good' : ''; };
-    const rows = effects.length ? effects.map((e) => {
-      const more = (lab.unit === 'money' ? e.dc : e.dg) > 0;
-      return `<div class="fx"><span class="fx-icon">${window.machineIcon(e.icon)}</span><div class="fx-body"><div class="fx-head"><span>${e.name}</span><strong class="${tone(e.dc, e.dg)}">${unit.value(e.dc, e.dg)}</strong></div><div class="fx-track"><i class="${more ? 'up' : 'down'}" style="width:${(100 * mag(e)) / max}%"></i></div></div></div>`;
-    }).join('') : '<p class="tl-empty">Dodajte element in tukaj boste videli njegov vpliv.</p>';
-    $('#lab-effect').innerHTML = `<h2>Kaj to pomeni?</h2><div class="seg fx-tabs">${tabs}</div><p class="fx-total"><strong class="${tone(dc, dg)}">${unit.value(dc, dg)}</strong><span>${unit.sub(dc, dg)}</span></p><div class="fx-list">${rows}</div><p class="hint">Zeleno je dobro: manj energije iz omrežja ali nižji strošek. Rdeče je slabo. ${NOTE[lab.unit]}</p>`;
+    const max = Math.max(1e-6, ...effects.map((e) => Math.abs(e.dc)));
+    const tone = (v) => (Math.abs(v) < 0.005 ? '' : v > 0 ? 'bad' : 'good');
+    const rows = effects.length ? effects.map((e) => `<div class="fx"><span class="fx-icon">${window.machineIcon(e.icon)}</span><div class="fx-body"><div class="fx-head"><span>${e.name}</span><strong class="${tone(e.dc)}">${signed(e.dc, 2)} €</strong></div><div class="fx-track"><i class="${e.dc > 0 ? 'up' : 'down'}" style="width:${(100 * Math.abs(e.dc)) / max}%"></i></div></div></div>`).join('')
+      : '<p class="tl-empty">Dodajte element in tukaj boste videli, koliko stane ali prihrani.</p>';
+    const year = dc * SCHOOL_YEAR_DAYS;
+    const words = Math.abs(dc) < 0.005 ? 'Račun za elektriko ostane enak.' : dc > 0 ? `Šola bi za elektriko plačala ${fmt(year, 0)} € več na leto.` : `Šola bi na leto prihranila ${fmt(-year, 0)} €.`;
+    $('#lab-effect').innerHTML = `<h2>Koliko to stane?</h2><p class="fx-total"><strong class="${tone(dc)}">${signed(dc, 2)} €</strong><span>na dan · ${signed(year, 0)} € v šolskem letu</span></p><p class="fx-words">${words} <small>(${signed(dg, 0)} kWh iz omrežja na dan)</small></p><div class="fx-list">${rows}</div><p class="hint">Zeleno: šola plača manj. Rdeče: šola plača več. Ocena: ${SCHOOL_YEAR_DAYS} šolskih dni, elektrika ${fmt(PRICE_DAY, 2)} €/kWh podnevi.</p>`;
   }
-  $('#lab-effect').addEventListener('click', (ev) => { const b = ev.target.closest('button[data-unit]'); if (b) { lab.unit = b.dataset.unit; drawLab(); } });
   const palette = $('#palette');
   window.LAB.TYPES.forEach((type) => {
     const b = document.createElement('button');
@@ -909,7 +899,11 @@
     state.view = v;
     document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-selected', b.dataset.view === v));
     document.querySelectorAll('.view').forEach((s) => { s.hidden = s.id !== `view-${v}`; });
-    $('#player').hidden = v === 'better';
+    const twinView = v === 'twin' || v === 'custom';
+    $('#player').hidden = v === 'better' || twinView;
+    document.body.classList.toggle('v-twin', twinView);
+    $('.sim-badge').textContent = twinView ? 'Resnične stavbe in vreme · ocenjena poraba' : 'Simulirani podatki · generična šola';
+    if (twinView) { if (window.TWIN) window.TWIN.show(v); else addEventListener('twin-ready', () => window.TWIN.show(state.view), { once: true }); }
     const stage3d = v === 'now' || v === 'lab';
     document.body.classList.toggle('v-now', stage3d);
     document.body.classList.toggle('v-lab', v === 'lab');
@@ -938,7 +932,7 @@
   $('#scrub').addEventListener('input', (e) => { setPlaying(false); state.t = +e.target.value; renderLive(); });
   document.querySelectorAll('[data-time]').forEach((b) => b.addEventListener('click', () => { setPlaying(false); state.t = +b.dataset.time; renderLive(); }));
   setInterval(() => {
-    if (!state.playing || state.view === 'better') return;
+    if (!state.playing || state.view === 'better' || state.view === 'twin' || state.view === 'custom') return;
     state.t = (state.t + 1) % T;
     if (state.t === 0 && state.view === 'now' && Date.now() - lastModeTouch > 120000) setMode(state.mode === 'base' ? 'milpShift' : 'base');
     else renderLive();
@@ -959,13 +953,14 @@
   // Public-screen mode: open with ?kiosk to return to the ambient view after 2 idle minutes.
   if (new URLSearchParams(location.search).has('kiosk')) {
     let idle;
-    const reset = () => { clearTimeout(idle); idle = setTimeout(() => { setView('now'); setPlaying(true); }, 120000); };
+    const reset = () => { clearTimeout(idle); idle = setTimeout(() => { const sc = new URLSearchParams(location.search).get('school'); setView(sc ? (sc === 'os-matije-copa-kranj' ? 'twin' : 'custom') : 'now'); setPlaying(true); }, 120000); };
     ['pointerdown', 'keydown'].forEach((e) => addEventListener(e, reset));
     reset();
   }
 
   paintMode();
-  setView('now');
+  const wantSchool = new URLSearchParams(location.search).get('school');
+  setView(wantSchool ? (wantSchool === 'os-matije-copa-kranj' ? 'twin' : 'custom') : 'now');
   import('./school3d.js?v=23').then((m) => {
     scene = m.createSchool3D($('#stage3d'), $('#tags'), { parts: PARTS, freeArea: state.view === 'lab' ? $('#lab-model') : $('#stage-free'), onSelect: selectPart, onRemove: removeItem, invites: INVITES });
     scene.setLab(state.view === 'lab');

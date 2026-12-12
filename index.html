@@ -7,7 +7,7 @@
   <meta name="description" content="Demo interaktivnega energetskega portala za šolsko avlo: sončna elektrarna, baterijski hranilnik in optimizacija porabe.">
   <meta name="theme-color" content="#b9e4ff">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23c98500'/><path d='M18 4 9 18h6l-1 10 9-14h-6z' fill='%230d0d0d'/></svg>">
-  <link rel="stylesheet" href="styles.css?v=23">
+  <link rel="stylesheet" href="styles.css?v=24">
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
 </head>
 <body>
@@ -21,6 +21,8 @@
       <button role="tab" id="tab-lab" aria-controls="view-lab" data-view="lab" aria-selected="false">Dodaj in preizkusi</button>
       <button role="tab" id="tab-explore" aria-controls="view-explore" data-view="explore" aria-selected="false">Kako deluje?</button>
       <button role="tab" id="tab-better" aria-controls="view-better" data-view="better" aria-selected="false">Kaj lahko naredimo bolje?</button>
+      <button role="tab" id="tab-twin" aria-controls="view-twin" data-view="twin" aria-selected="false">OŠ Matije Čopa</button>
+      <button role="tab" id="tab-custom" aria-controls="view-custom" data-view="custom" aria-selected="false">+ Tvoja šola</button>
     </nav>
   </header>
 
@@ -180,6 +182,14 @@
         </div>
       </div>
     </section>
+
+    <section id="view-twin" class="view" role="tabpanel" aria-labelledby="tab-twin" hidden>
+      <div id="twin-host"></div>
+    </section>
+
+    <section id="view-custom" class="view" role="tabpanel" aria-labelledby="tab-custom" hidden>
+      <div id="custom-host"></div>
+    </section>
   </main>
 
   <footer class="player" id="player">
@@ -189,9 +199,10 @@
   </footer>
   <div id="tip" role="status" hidden></div>
 
-  <script src="data.js?v=23"></script>
-  <script src="icons.js?v=23"></script>
-  <script src="lab.js?v=23"></script>
-  <script src="app.js?v=23"></script>
+  <script src="data.js?v=24"></script>
+  <script src="icons.js?v=24"></script>
+  <script src="lab.js?v=24"></script>
+  <script src="app.js?v=24"></script>
+  <script type="module" src="twin.js?v=24"></script>
 </body>
 </html>
