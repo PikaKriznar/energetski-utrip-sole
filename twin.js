@@ -110,35 +110,116 @@ function ringsOf(el) {
   if (el.type === 'relation' && el.members) return el.members.filter((m) => m.role === 'outer' && m.geometry && m.geometry.length > 3).map((m) => m.geometry);
   return [];
 }
-async function fetchBuildings(lat, lon) {
-  const q = `[out:json][timeout:25];
-(way(around:250,${lat},${lon})["amenity"="school"];relation(around:250,${lat},${lon})["amenity"="school"];)->.s;
-.s map_to_area->.a;
-(way(area.a)["building"];relation(area.a)["building"];)->.b;
-(way(around:70,${lat},${lon})["building"];)->.n;
-(.s;.b;.n;);
-out tags geom;`;
-  const res = await overpass(q);
-  const P = project(lat, lon);
+// Stavbe šole. Deluje za vse načine vrisa v OSM:
+// (1) šola je območje (way/relation) → vse stavbe znotraj njega (tudi velike kampuse, prek bbox),
+// (2) šola je le točka ali naslov → najbližje šolsko območje v 300 m, sicer skupina sosednjih stavb okoli točke.
+function parseElements(res, P) {
   const schools = [], blds = [];
   for (const el of res.elements || []) {
     for (const ring of ringsOf(el)) {
       const pts = ring.map((g) => P(g.lat, g.lon));
       if (pts.length > 3 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
       const tags = el.tags || {};
-      if (tags.amenity === 'school') schools.push({ pts, tags });
+      if (tags.amenity === 'school') schools.push({ pts, tags, id: `${el.type}${el.id}` });
       if (tags.building) blds.push({ pts, tags, id: `${el.type}${el.id}` });
     }
   }
-  // Izberemo šolsko območje, v katerem je najdena točka (ali najbližje).
-  schools.sort((a, b) => (inside([0, 0], b.pts) - inside([0, 0], a.pts)) || (Math.hypot(...centroid(a.pts)) - Math.hypot(...centroid(b.pts))));
-  const site = schools[0];
-  let chosen = site ? blds.filter((b) => inside(centroid(b.pts), site.pts) || b.tags.amenity === 'school') : [];
-  if (!chosen.length) chosen = blds.filter((b) => b.tags.amenity === 'school' || Math.hypot(...centroid(b.pts)) < 70);
+  return { schools, blds };
+}
+const minDist = (a, b) => Math.min(...a.pts.flatMap((p) => b.pts.map((q) => Math.hypot(p[0] - q[0], p[1] - q[1]))));
+function clusterAround(blds, maxStart = 120) {
+  const near = blds.filter((b) => polyArea(b.pts) > 40).map((b) => ({ b, d: inside([0, 0], b.pts) ? 0 : Math.min(...b.pts.map((p) => Math.hypot(...p))) })).sort((x, y) => x.d - y.d);
+  if (!near.length || near[0].d > maxStart) return [];
+  const chosen = [near[0].b];
+  const isSchoolish = (b) => /school|sports_hall|gymnasium|kindergarten/.test(b.tags.building) || b.tags.amenity === 'school';
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const { b } of near) {
+      if (chosen.includes(b)) continue;
+      const d = Math.min(...chosen.map((c) => minDist(b, c)));
+      if (d < 6 || (isSchoolish(b) && d < 40)) { chosen.push(b); grew = true; }
+    }
+  }
+  return chosen;
+}
+async function fetchBuildings(lat, lon, osm) {
+  const P = project(lat, lon);
+  let site = null, chosen = [];
+  if (osm && (osm.t === 'w' || osm.t === 'r')) {
+    const sel = osm.t === 'w' ? `way(${osm.id})` : `rel(${osm.id})`;
+    const first = await overpass(`[out:json][timeout:25];${sel};out tags geom;`);
+    const el = (first.elements || [])[0];
+    const bb = el && el.bounds;
+    if (bb) {
+      const pad = 0.0003;
+      const res = await overpass(`[out:json][timeout:25];(way["building"](${bb.minlat - pad},${bb.minlon - pad},${bb.maxlat + pad},${bb.maxlon + pad});relation["building"](${bb.minlat - pad},${bb.minlon - pad},${bb.maxlat + pad},${bb.maxlon + pad}););out tags geom;`);
+      const { blds } = parseElements(res, P);
+      const s0 = parseElements(first, P);
+      site = s0.schools[0] || null;
+      if (site) chosen = blds.filter((b) => inside(centroid(b.pts), site.pts));
+      if (el.tags && el.tags.building) chosen.push(...s0.blds);
+    }
+  }
+  if (!chosen.length) {
+    const res = await overpass(`[out:json][timeout:25];
+(way(around:300,${lat},${lon})["amenity"="school"];relation(around:300,${lat},${lon})["amenity"="school"];)->.s;
+(way(around:250,${lat},${lon})["building"];relation(around:250,${lat},${lon})["building"];)->.b;
+(.s;.b;);out tags geom;`);
+    const { schools, blds } = parseElements(res, P);
+    const dist = (x) => (inside([0, 0], x.pts) ? 0 : Math.min(...x.pts.map((p) => Math.hypot(...p))));
+    schools.sort((x, y) => dist(x) - dist(y));
+    site = schools.find((x) => dist(x) < 120) || null;
+    if (site) chosen = blds.filter((b) => inside(centroid(b.pts), site.pts) || b.tags.amenity === 'school');
+    if (!chosen.length) chosen = clusterAround(blds);
+  }
   const seen = new Set();
   chosen = chosen.filter((b) => !seen.has(b.id) && seen.add(b.id) && polyArea(b.pts) > 25);
   return { site: site ? site.pts : null, buildings: chosen.map(toBuilding) };
 }
+
+// ---- Seznam vseh šol v Sloveniji (OSM, shranjen v brskalnik za 30 dni) ----------
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .replace(/\bp\.?\s?o\.?\s?s\b\.?/g, 'podruznicna osnovna sola ').replace(/\bo\.?\s?s\b\.?/g, 'osnovna sola ')
+  .replace(/\bs\.?\s?c\b\.?/g, 'solski center ').replace(/[^a-z0-9]+/g, ' ').trim();
+let schoolIndex = null;
+async function loadSchoolIndex(force = false) {
+  if (schoolIndex && !force) return schoolIndex;
+  try {
+    const c = JSON.parse(localStorage.getItem('eus-si-schools'));
+    if (!force && c && c.v === 2 && Date.now() - c.at < 30 * 864e5) return (schoolIndex = c.list);
+  } catch (e) { /* ni shranjeno */ }
+  const res = await overpass(`[out:json][timeout:90];area["ISO3166-1"="SI"][admin_level=2]->.si;(nwr["amenity"="school"](area.si););out center tags;`);
+  const list = [];
+  for (const el of res.elements || []) {
+    const t = el.tags || {}, name = t.name || t['name:sl'] || t.official_name;
+    if (!name) continue;
+    const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
+    if (lat == null) continue;
+    const street = [t['addr:street'] || t['addr:place'], t['addr:housenumber']].filter(Boolean).join(' ');
+    const city = t['addr:city'] || t['addr:place'] || '';
+    list.push({ t: el.type[0], id: el.id, n: name, a: [street, [t['addr:postcode'], city].filter(Boolean).join(' ')].filter(Boolean).join(', '), lat: +lat.toFixed(6), lon: +lon.toFixed(6), os: /osnovna sola|podruznicna|\bos\b/.test(norm(name)) ? 1 : 0 });
+  }
+  list.forEach((x) => { x.k = norm(`${x.n} ${x.a}`); });
+  try { localStorage.setItem('eus-si-schools', JSON.stringify({ v: 2, at: Date.now(), list })); } catch (e) { /* prevelik ali zasebni način */ }
+  return (schoolIndex = list);
+}
+function searchSchools(list, q, n = 8) {
+  const all = norm(q).split(' ').filter(Boolean);
+  if (!all.length) return [];
+  // »osnovna šola« ipd. ni obvezno: podružnice so pogosto vpisane le kot »Podružnična šola X«.
+  const SOFT = new Set(['osnovna', 'sola', 'podruznicna']);
+  const words = all.some((w) => !SOFT.has(w)) ? all.filter((w) => !SOFT.has(w)) : all;
+  const scored = [];
+  for (const x of list) {
+    if (!words.every((w) => x.k.includes(w))) continue;
+    const nameN = norm(x.n);
+    const score = words.reduce((s, w) => s + (new RegExp(`\\b${w}`).test(nameN) ? 2 : new RegExp(`\\b${w}`).test(x.k) ? 1 : 0.5), 0) + x.os;
+    scored.push([score, x]);
+  }
+  return scored.sort((a, b) => b[0] - a[0] || a[1].n.length - b[1].n.length).slice(0, n).map((s) => s[1]);
+}
+
 function toBuilding(b) {
   const t = b.tags, name = `${t.name || ''} ${t.description || ''}`.toLowerCase();
   const gym = /sports_hall|gymnasium/.test(t.building) || t.leisure === 'sports_hall' || /telovadnic|dvoran/.test(name);
@@ -174,11 +255,11 @@ function estimate(p) {
 const val = (p, key) => (p.user && p.user[key] != null && p.user[key] !== '' ? +p.user[key] : p.est[key]);
 const isUser = (p, key) => p.user && p.user[key] != null && p.user[key] !== '';
 
-async function buildProfile({ id, name, address, lat, lon, note }, onStep = () => {}) {
-  const p = { id, name, address, lat, lon, note, user: {}, sources: {}, created: new Date().toISOString() };
+async function buildProfile({ id, name, address, lat, lon, note, osm }, onStep = () => {}) {
+  const p = { id, name, address, lat, lon, note, osm, user: {}, sources: {}, created: new Date().toISOString() };
   onStep('Nalagam obrise stavb iz OpenStreetMap …');
   try {
-    const r = await fetchBuildings(lat, lon);
+    const r = await fetchBuildings(lat, lon, osm);
     p.site = r.site; p.buildings = r.buildings;
     p.sources.buildings = r.buildings.length ? 'osm' : 'synthetic';
   } catch (e) { p.buildings = []; p.sources.buildings = 'synthetic'; p.osmError = String(e.message || e); }
@@ -201,6 +282,8 @@ async function fetchWeather(lat, lon) {
     days[d] = days[d] || { ghi: new Array(24).fill(null), temp: new Array(24).fill(null), cloud: new Array(24).fill(null) };
     days[d].ghi[h] = r.hourly.shortwave_radiation[i]; days[d].temp[h] = r.hourly.temperature_2m[i]; days[d].cloud[h] = r.hourly.cloud_cover[i];
   });
+  const means = Object.values(days).map((d) => d.temp.filter((v) => v != null)).filter((a) => a.length > 12).map((a) => sum(a) / a.length);
+  if (means.length) Object.defineProperty(days, '_ref', { value: sum(means) / means.length, enumerable: false });
   weatherCache[key] = { at: Date.now(), days };
   return days;
 }
@@ -244,7 +327,9 @@ function dayModel(p, date, weather, now) {
   const exp = expectedDay(p, date);
   const tmean = sum(w.temp) / 24;
   const heatMonth = m <= 3 || m >= 9;
-  const tempF = heatMonth ? 1 + 0.008 * Math.max(-8, Math.min(12, T_REF[m] - tmean)) : 1 + 0.006 * Math.max(0, tmean - 24);
+  // Referenca: povprečje zadnjih tednov na tej lokaciji (deluje za Koper in Kranjsko Goro), sicer tipična vrednost.
+  const ref = weather._ref ?? T_REF[m];
+  const tempF = heatMonth ? 1 + 0.008 * Math.max(-8, Math.min(12, ref - tmean)) : 1 + 0.006 * Math.max(0, tmean - 24);
   const peak = Math.max(...exp);
   const events = [];
   let load;
@@ -684,18 +769,20 @@ function showCustom(hostSel) {
   host.innerHTML = `
     <div class="card gen-card">
       <div class="gen-intro">
-        <h2>Ustvari digitalnega dvojčka za svojo šolo</h2>
-        <p class="sub">Vpišite ime ali naslov osnovne šole. Obrise stavb poiščemo v OpenStreetMap, vreme v Open-Meteo, porabo pa ocenimo iz površine, dokler šola ne uvozi meritev.</p>
+        <h2>Ustvari digitalnega dvojčka za katerokoli šolo v Sloveniji</h2>
+        <p class="sub">Začnite tipkati ime šole ali kraj. Obrise stavb poiščemo v OpenStreetMap, vreme v Open-Meteo, porabo pa ocenimo iz površine, dokler šola ne uvozi meritev.</p>
       </div>
-      <form class="gen-form">
-        <input name="q" required placeholder="npr. OŠ Stražišče Kranj ali Šolska ulica 2, Kranj" aria-label="Ime ali naslov šole">
+      <form class="gen-form" autocomplete="off">
+        <input name="q" required placeholder="npr. OŠ Stražišče, Koper, Šolska ulica 2 Kranj" aria-label="Ime šole, kraj ali naslov" aria-describedby="gen-index">
         <button class="btn-dark">Poišči</button>
       </form>
+      <p class="sub gen-index" id="gen-index">Nalagam seznam šol iz OpenStreetMap …</p>
       <div class="gen-results" aria-live="polite"></div>
       <div class="gen-saved"></div>
     </div>
     <div class="gen-twin"></div>`;
-  let twin = null;
+  let twin = null, list = [], hits = [];
+  const out = $('.gen-results', host), input = $('.gen-form input', host);
   const saved = () => {
     const ids = store.ids().filter((id) => !PRESETS[id]);
     $('.gen-saved', host).innerHTML = ids.length ? `<span class="sub">Shranjene šole na tem zaslonu:</span> ${ids.map((id) => { const p = loadProfile(id); return p ? `<button class="chip" data-open="${esc(id)}">${esc(p.name)}</button>` : ''; }).join('')}` : '';
@@ -707,29 +794,50 @@ function showCustom(hostSel) {
     saved();
     $('.gen-twin', host).scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
+  const hitHtml = (h, i) => `<button class="gen-hit" data-i="${i}"><b>${h.school ? '🏫 ' : '📍 '}${esc(h.name)}</b><span>${esc(h.label || 'naslov ni vpisan v OSM')}</span></button>`;
+  const showHits = (title, extra = '') => { out.innerHTML = hits.length ? `<p class="sub">${title}</p>${hits.map(hitHtml).join('')}${extra}` : extra; };
+  const fromIndex = (x) => ({ name: x.n, label: x.a, lat: x.lat, lon: x.lon, school: true, osm: { t: x.t, id: x.id }, id: `osm-${x.t}${x.id}` });
+  const byAddress = '<button type="submit" class="gen-more">Ni na seznamu? Išči po naslovu ali kraju</button>';
+  input.addEventListener('input', () => {
+    const q = input.value.trim();
+    if (!list.length || q.length < 2) { if (!q) out.innerHTML = ''; return; }
+    hits = searchSchools(list, q).map(fromIndex);
+    showHits(hits.length ? 'Izberite šolo:' : '', hits.length ? byAddress : `<p class="sub">Na seznamu ni zadetka. Pritisnite »Poišči« za iskanje po naslovu.</p>`);
+  });
   $('.gen-form', host).addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const q = ev.target.q.value.trim(), out = $('.gen-results', host);
-    out.innerHTML = '<p class="sub">Iščem …</p>';
+    const q = input.value.trim(); if (!q) return;
+    out.innerHTML = '<p class="sub">Iščem po naslovu …</p>';
     let res = [];
     try { res = await geocode(q); } catch (e) { out.innerHTML = '<p class="sub">Iskanje ni uspelo (ni povezave do OpenStreetMap). Poskusite znova.</p>'; return; }
-    if (!res.length) { out.innerHTML = '<p class="sub">Ničesar nisem našla. Poskusite z naslovom, npr. »Šolska ulica 2, Kranj«.</p>'; return; }
-    out.innerHTML = `<p class="sub">Izberite pravo šolo:</p>${res.map((r, i) => `<button class="gen-hit" data-i="${i}"><b>${r.isSchool ? '🏫 ' : '📍 '}${esc(r.name)}</b><span>${esc(r.label)}</span></button>`).join('')}`;
-    out.onclick = async (e) => {
-      const b = e.target.closest('.gen-hit'); if (!b) return;
-      const r = res[+b.dataset.i];
-      const name = r.isSchool ? r.name : q;
-      out.innerHTML = '<p class="sub gen-progress">Pripravljam …</p>';
-      const id = slug(name);
-      const p = await buildProfile({ id, name, address: r.label.split(',').map((x) => x.trim()).filter((x, i) => !(i === 0 && x === r.name)).slice(0, 3).join(', '), lat: r.lat, lon: r.lon }, (m) => { const el = $('.gen-progress', host); if (el) el.textContent = m; });
-      const old = loadProfile(id); if (old) { p.user = old.user; p.meter = old.meter; }
-      saveProfile(p);
-      out.innerHTML = p.sources.buildings === 'osm' ? `<p class="sub">Najdenih ${p.buildings.length} stavb. Ocene preverite pod »Podatki šole in viri«.</p>` : '<p class="sub">Za to lokacijo v OpenStreetMap ni obrisov stavb, zato je model shematski. Vnesite podatke šole ali dorišite stavbe na openstreetmap.org.</p>';
-      open(p);
-    };
+    hits = res.map((r) => ({ name: r.isSchool ? r.name : q, label: r.label.split(',').map((x) => x.trim()).filter((x, i) => !(i === 0 && x === r.name)).slice(0, 4).join(', '), lat: r.lat, lon: r.lon, school: r.isSchool, id: slug(r.isSchool ? r.name : q) }));
+    // Iz najdenega kraja/naslova predlagamo še šole v bližini.
+    if (list.length && res[0]) {
+      const P = project(res[0].lat, res[0].lon);
+      const near = list.map((x) => [Math.hypot(...P(x.lat, x.lon)), x]).filter(([d]) => d < 4000).sort((a, b) => a[0] - b[0]).slice(0, 6).map(([, x]) => fromIndex(x));
+      hits = [...near, ...hits.filter((h) => !near.some((n) => n.name === h.name))];
+    }
+    showHits(hits.length ? 'Šole v bližini in zadetki po naslovu:' : '', hits.length ? '' : '<p class="sub">Ničesar nisem našla. Poskusite s krajem ali naslovom, npr. »Šolska ulica 2, Kranj«.</p>');
+  });
+  out.addEventListener('click', async (e) => {
+    const b = e.target.closest('.gen-hit'); if (!b) return;
+    const h = hits[+b.dataset.i];
+    out.innerHTML = '<p class="sub gen-progress">Pripravljam …</p>';
+    const p = await buildProfile({ id: h.id, name: h.name, address: h.label, lat: h.lat, lon: h.lon, osm: h.osm }, (m) => { const el = $('.gen-progress', host); if (el) el.textContent = m; });
+    const old = loadProfile(h.id); if (old) { p.user = old.user; p.meter = old.meter; }
+    saveProfile(p);
+    out.innerHTML = p.sources.buildings === 'osm' ? `<p class="sub">Najdenih ${p.buildings.length} stavb. Ocene preverite pod »Podatki šole in viri«.</p>`
+      : `<p class="sub">${p.osmError ? 'OpenStreetMap se ni odzval, zato je model zaenkrat shematski. Poskusite znova čez minuto.' : 'Za to šolo v OpenStreetMap ni obrisov stavb, zato je model shematski. Stavbe lahko kdorkoli doriše na openstreetmap.org.'}</p>`;
+    open(p);
   });
   host.addEventListener('click', (e) => { const b = e.target.closest('[data-open]'); if (b) { const p = loadProfile(b.dataset.open); if (p) open(p); } });
   saved();
+  loadSchoolIndex().then((l) => {
+    list = l;
+    const os = l.filter((x) => x.os).length;
+    $('.gen-index', host).textContent = `Na seznamu je ${fmt(l.length)} šol iz OpenStreetMap (od tega ${fmt(os)} osnovnih in podružničnih). Ni vaše? Poiščite jo po naslovu.`;
+    if (input.value.trim()) input.dispatchEvent(new Event('input'));
+  }).catch(() => { $('.gen-index', host).textContent = 'Seznama šol ni bilo mogoče naložiti. Iščete lahko po imenu ali naslovu.'; });
   const want = new URLSearchParams(location.search).get('school');
   if (want && !PRESETS[want] && loadProfile(want)) open(loadProfile(want));
 }
@@ -740,6 +848,6 @@ window.TWIN = {
     if (view === 'custom') showCustom('#custom-host');
   },
   // za teste in za skripto: čisti model brez spleta
-  _model: { dayModel, buildProfile, estimate, syntheticBuildings, parseMeterCsv, isSchoolDay, expectedDay },
+  _model: { dayModel, buildProfile, estimate, syntheticBuildings, parseMeterCsv, isSchoolDay, expectedDay, searchSchools, norm, clusterAround },
 };
 window.dispatchEvent(new Event('twin-ready'));

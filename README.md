@@ -10,7 +10,7 @@ Demo interaktivnega energetskega portala za zaslon v šolski avli: sončna elekt
 - **Kako deluje?** – shema energijskih tokov z razlagami posameznih komponent.
 - **Kaj lahko naredimo bolje?** – primerjava osnovnega in optimiziranega delovanja, kapacitet baterije, vremena ter priporočila za kuhinjo.
 - **OŠ Matije Čopa** – digitalni dvojček konkretne šole: obrisi stavb iz OpenStreetMap, sevanje in temperatura iz Open-Meteo, **energijska ura** (je dan v zelenem ali v rdečem?), koledar zadnjih tednov in *Kaj lahko jutri narediš bolje?*.
-- **+ Tvoja šola** – vpišeš ime ali naslov poljubne OŠ, portal poišče stavbe in naredi enakega dvojčka. Profil se shrani v brskalnik zaslona; povezava `?school=<id>&kiosk` ga odpre neposredno.
+- **+ Tvoja šola** – iskalnik po vseh šolah v Sloveniji (seznam iz OpenStreetMap, shranjen v brskalnik za 30 dni; razume okrajšave OŠ, POŠ, ŠC) ali po naslovu oz. kraju (pokaže šole v bližini). Portal poišče stavbe in naredi enakega dvojčka. Profil se shrani v brskalnik zaslona; povezava `?school=<id>&kiosk` ga odpre neposredno.
 
 Za javni zaslon dodajte `?kiosk` na konec povezave: po dveh minutah brez dotika se portal vrne na ambientni prikaz.
 

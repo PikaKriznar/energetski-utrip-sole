@@ -476,3 +476,5 @@ body.v-twin main { margin-top: var(--gap); }
 .gen-saved { display: flex; flex-wrap: wrap; gap: .4em; align-items: center; }
 @media (max-width: 1200px) { .twin-grid { grid-template-columns: 1fr 1fr; } .twin-side { grid-column: 1 / -1; } }
 @media (max-width: 760px) { .twin-grid { grid-template-columns: 1fr; } .twin-canvas { min-height: 300px; } }
+.gen-index { margin-top: -.3em; }
+.gen-more { align-self: flex-start; background: none; border: 0; color: var(--load); text-decoration: underline; padding: .4em 0; min-height: 44px; }
